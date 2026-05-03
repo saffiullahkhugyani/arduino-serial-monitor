@@ -1,6 +1,19 @@
 'use client';
 
-import { useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CartesianGrid,
+  Line,
+  LineChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+
+type ThemeMode = 'light' | 'dark';
+type Tab = 'monitor' | 'graphs';
+type LineEnding = 'none' | 'lf' | 'cr' | 'crlf';
 
 interface SerialLog {
   id: number;
@@ -8,164 +21,104 @@ interface SerialLog {
   timestamp: string;
 }
 
-type LineEnding = 'none' | 'lf' | 'cr' | 'crlf';
-
-type ThemeMode = 'dark' | 'light';
-
-function lineEndingToSuffix(mode: LineEnding): string {
-  switch (mode) {
-    case 'none':
-      return '';
-    case 'lf':
-      return '\n';
-    case 'cr':
-      return '\r';
-    case 'crlf':
-      return '\r\n';
-    default:
-      return '\n';
-  }
+interface DataPoint {
+  idx: number;
+  t: string;
+  v: number;
 }
 
-type PortOption = {
+interface PortOption {
   key: string;
   label: string;
   port: SerialPort;
-};
-
-const BAUD_RATES = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200] as const;
-
-function portLabel(port: SerialPort, fallbackIndex: number): string {
-  const anyPort = port as unknown as { displayName?: string; productName?: string; name?: string };
-  const info = port.getInfo?.();
-  const vid = info?.usbVendorId;
-  const pid = info?.usbProductId;
-
-  const name = anyPort.displayName || anyPort.productName || anyPort.name;
-  if (name && name.trim().length > 0) return name.trim();
-
-  if (typeof vid === 'number' && typeof pid === 'number') {
-    const v = vid.toString(16).padStart(4, '0').toUpperCase();
-    const p = pid.toString(16).padStart(4, '0').toUpperCase();
-    return `USB VID:${v} PID:${p}`;
-  }
-
-  return `Authorized Port ${fallbackIndex + 1}`;
 }
 
-function escapeCsvCell(value: string): string {
-  const s = value.replace(/\r?\n/g, ' ').trim();
-  if (/[",]/.test(s)) return `"${s.replaceAll('"', '""')}"`;
-  return s;
+const BAUD_RATES = [300, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200] as const;
+const MAX_POINTS = 100;
+
+function lineEndingToSuffix(lineEnding: LineEnding): string {
+  if (lineEnding === 'lf') return '\n';
+  if (lineEnding === 'cr') return '\r';
+  if (lineEnding === 'crlf') return '\r\n';
+  return '';
+}
+
+function formatPortLabel(port: SerialPort, index: number): string {
+  const info = port.getInfo();
+  const vendor = info.usbVendorId;
+  const product = info.usbProductId;
+  if (typeof vendor === 'number' && typeof product === 'number') {
+    return `USB VID:${vendor.toString(16).padStart(4, '0').toUpperCase()} PID:${product
+      .toString(16)
+      .padStart(4, '0')
+      .toUpperCase()}`;
+  }
+  return `Port ${index + 1}`;
+}
+
+function parseValue(message: string): number | null {
+  const dPrefixed = message.match(/D:\s*([-+]?\d+(\.\d+)?)/i);
+  if (dPrefixed) return Number.parseFloat(dPrefixed[1]);
+  const anyNum = message.match(/[-+]?\d+(\.\d+)?/);
+  return anyNum ? Number.parseFloat(anyNum[0]) : null;
 }
 
 export default function SerialMonitor() {
   const [isConnected, setIsConnected] = useState(false);
+  const [isSupported] = useState(() => typeof navigator !== 'undefined' && 'serial' in navigator);
   const [logs, setLogs] = useState<SerialLog[]>([]);
-  const [baudRate, setBaudRate] = useState(9600);
+  const [dataPoints, setDataPoints] = useState<DataPoint[]>([]);
+  const [ports, setPorts] = useState<PortOption[]>([]);
+  const [selectedPortKey, setSelectedPortKey] = useState('');
+  const [connectedLabel, setConnectedLabel] = useState('');
+  const [baudRate, setBaudRate] = useState<number>(9600);
   const [sendText, setSendText] = useState('');
   const [lineEnding, setLineEnding] = useState<LineEnding>('lf');
   const [autoScroll, setAutoScroll] = useState(true);
-
-  const [ports, setPorts] = useState<PortOption[]>([]);
-  const [selectedPortKey, setSelectedPortKey] = useState<string>('');
-  const selectedPortRef = useRef<SerialPort | null>(null);
-  const [connectedLabel, setConnectedLabel] = useState<string>('');
-
+  const [tab, setTab] = useState<Tab>('monitor');
   const [theme, setTheme] = useState<ThemeMode>(() => {
-    if (typeof window === 'undefined') return 'dark';
+    if (typeof window === 'undefined') return 'light';
     const stored = window.localStorage.getItem('neoserial_theme');
     if (stored === 'dark' || stored === 'light') return stored;
     return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
 
-  const [isSupported] = useState(
-    () => typeof navigator !== 'undefined' && 'serial' in navigator,
-  );
-  const logsEndRef = useRef<HTMLDivElement>(null);
-  const logCountRef = useRef(0);
-  /** Live handles for teardown — React state can be cleared while the port stays open. */
+  const selectedPortRef = useRef<SerialPort | null>(null);
   const portRef = useRef<SerialPort | null>(null);
   const readerRef = useRef<ReadableStreamDefaultReader<string> | null>(null);
-  /** Resolves when port.readable → TextDecoder pipe is fully closed (required before port.close()). */
   const readableClosedRef = useRef<Promise<void>>(Promise.resolve());
-  const cleanupInFlightRef = useRef<Promise<void> | null>(null);
-  /** Serialize writes — only one `writable.getWriter()` at a time. */
+  const logCountRef = useRef(0);
+  const pointCountRef = useRef(0);
+  const logsEndRef = useRef<HTMLDivElement>(null);
   const sendQueueRef = useRef(Promise.resolve());
   const textEncoderRef = useRef(new TextEncoder());
-  const reconnectInFlightRef = useRef<Promise<void> | null>(null);
 
-  const cleanupSerialResources = async () => {
-    if (cleanupInFlightRef.current) {
-      await cleanupInFlightRef.current;
-      return;
-    }
-    cleanupInFlightRef.current = (async () => {
-      const r = readerRef.current;
-      const p = portRef.current;
-      readerRef.current = null;
-      portRef.current = null;
+  const latest = useMemo(() => (dataPoints.length > 0 ? dataPoints[dataPoints.length - 1].v : 0), [dataPoints]);
+  const minVal = useMemo(() => (dataPoints.length > 0 ? Math.min(...dataPoints.map((d) => d.v)) : 0), [dataPoints]);
+  const maxVal = useMemo(() => (dataPoints.length > 0 ? Math.max(...dataPoints.map((d) => d.v)) : 0), [dataPoints]);
+  const avgVal = useMemo(() => {
+    if (dataPoints.length === 0) return 0;
+    const total = dataPoints.reduce((sum, point) => sum + point.v, 0);
+    return total / dataPoints.length;
+  }, [dataPoints]);
+  const selectedPort = useMemo(
+    () => ports.find((option) => option.key === selectedPortKey)?.port ?? null,
+    [ports, selectedPortKey],
+  );
 
-      if (r) {
-        try {
-          await r.cancel();
-        } catch {
-          /* ignore */
-        }
-      }
-      try {
-        await readableClosedRef.current;
-      } catch {
-        /* pipeTo may reject when canceling */
-      }
-      readableClosedRef.current = Promise.resolve();
-
-      if (p) {
-        try {
-          await p.close();
-        } catch {
-          /* ignore */
-        }
-      }
-    })();
-    try {
-      await cleanupInFlightRef.current;
-    } finally {
-      cleanupInFlightRef.current = null;
-    }
-  };
-
-  useEffect(() => {
-    if (!autoScroll) return;
-    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logs]);
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    const html = document.documentElement;
-    html.classList.toggle('dark', theme === 'dark');
-    // Also set data attribute as backup
-    html.setAttribute('data-theme', theme);
-    try {
-      window.localStorage.setItem('neoserial_theme', theme);
-    } catch {
-      /* ignore */
-    }
-  }, [theme]);
-
-  const refreshAuthorizedPorts = async (preferredPort?: SerialPort) => {
+  const refreshAuthorizedPorts = useCallback(async (preferredPort?: SerialPort) => {
     if (!isSupported) return;
     try {
       const authorized = await navigator.serial.getPorts();
-      const options: PortOption[] = authorized.map((p, idx) => ({
-        key: `${idx}:${portLabel(p, idx)}`,
-        label: portLabel(p, idx),
-        port: p,
+      const options: PortOption[] = authorized.map((port, index) => ({
+        key: `${index}-${formatPortLabel(port, index)}`,
+        label: formatPortLabel(port, index),
+        port,
       }));
       setPorts(options);
 
       if (preferredPort) {
-        const match = options.find((o) => o.port === preferredPort);
+        const match = options.find((option) => option.port === preferredPort);
         if (match) {
           setSelectedPortKey(match.key);
           selectedPortRef.current = match.port;
@@ -173,486 +126,471 @@ export default function SerialMonitor() {
         }
       }
 
-      const stillSelected = options.find((o) => o.key === selectedPortKey);
-      const next = stillSelected ?? options[0];
-      setSelectedPortKey(next?.key ?? '');
-      selectedPortRef.current = next?.port ?? null;
-    } catch (e) {
-      console.error('Failed to list ports:', e);
+      const selected = options.find((option) => option.key === selectedPortKey) ?? options[0];
+      setSelectedPortKey(selected?.key ?? '');
+      selectedPortRef.current = selected?.port ?? null;
+    } catch (error) {
+      console.error('Failed to refresh serial ports:', error);
       setPorts([]);
       setSelectedPortKey('');
       selectedPortRef.current = null;
     }
-  };
+  }, [isSupported, selectedPortKey]);
 
-  useEffect(() => {
-    if (!isSupported) return;
-    refreshAuthorizedPorts().catch(() => void 0);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isSupported]);
+  const cleanupSerial = useCallback(async () => {
+    const reader = readerRef.current;
+    const port = portRef.current;
+    readerRef.current = null;
+    portRef.current = null;
 
-  useEffect(() => {
-    const found = ports.find((p) => p.key === selectedPortKey);
-    selectedPortRef.current = found?.port ?? null;
-  }, [ports, selectedPortKey]);
-
-  const connectSelectedPort = async (port: SerialPort, nextBaudRate = baudRate) => {
-    try {
-      await cleanupSerialResources();
-
+    if (reader) {
       try {
-        await port.open({ baudRate: nextBaudRate });
-      } catch (e) {
-        if (
-          e instanceof DOMException &&
-          e.name === 'InvalidStateError' &&
-          /already open/i.test(e.message)
-        ) {
-          portRef.current = port;
-          await cleanupSerialResources();
-          await port.open({ baudRate: nextBaudRate });
-        } else {
-          throw e;
-        }
+        await reader.cancel();
+      } catch (error) {
+        console.error('Failed to cancel reader:', error);
       }
+      reader.releaseLock();
+    }
 
-      portRef.current = port;
-      setConnectedLabel(portLabel(port, 0));
-
-      const textDecoder = new TextDecoderStream();
-      readableClosedRef.current = port.readable.pipeTo(
-        textDecoder.writable as WritableStream<Uint8Array>,
-      );
-      const reader = textDecoder.readable.getReader();
-
-      readerRef.current = reader;
-      setIsConnected(true);
-
-      readFromPort(reader);
+    try {
+      await readableClosedRef.current;
     } catch (error) {
-      await cleanupSerialResources();
-      setIsConnected(false);
-      setConnectedLabel('');
-      if ((error as Error).name !== 'NotAllowedError') {
-        console.error('Failed to open port:', error);
+      console.error('Readable stream close failed:', error);
+    } finally {
+      readableClosedRef.current = Promise.resolve();
+    }
+
+    if (port) {
+      try {
+        await port.close();
+      } catch (error) {
+        console.error('Failed to close port:', error);
       }
     }
-  };
+  }, []);
 
-  const readFromPort = async (reader: ReadableStreamDefaultReader<string>) => {
+  const readLoop = useCallback(async (reader: ReadableStreamDefaultReader<string>) => {
     let buffer = '';
-
     try {
       while (true) {
-        const { value, done } = await reader.read() as { value?: string; done: boolean };
-        if (done) {
-          break;
-        }
-        if (value) {
-          buffer += value;
-          const lines = buffer.split('\n');
-          buffer = lines.pop() || '';
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value) continue;
 
-          lines.forEach((line) => {
-            if (line.trim()) {
-              const now = new Date();
-              const timeStr = now.toLocaleTimeString('en-US', {
-                hour12: false,
-                hour: '2-digit',
-                minute: '2-digit',
-                second: '2-digit',
-              });
+        buffer += value;
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
 
-              setLogs((prevLogs) => [
-                ...prevLogs,
-                {
-                  id: logCountRef.current++,
-                  message: line.trim(),
-                  timestamp: timeStr,
-                },
-              ]);
-            }
+        for (const rawLine of lines) {
+          const message = rawLine.trim();
+          if (!message) continue;
+
+          const now = new Date();
+          const timestamp = now.toLocaleTimeString('en-US', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit',
           });
+
+          setLogs((prev) => [...prev, { id: logCountRef.current++, message, timestamp }]);
+          const valueNum = parseValue(message);
+          if (valueNum !== null) {
+            setDataPoints((prev) => {
+              const next = [...prev, { idx: pointCountRef.current++, t: timestamp, v: valueNum }];
+              return next.length > MAX_POINTS ? next.slice(-MAX_POINTS) : next;
+            });
+          }
         }
       }
     } catch (error) {
-      console.error('Error reading from port:', error);
+      console.error('Serial read loop failed:', error);
     } finally {
-      await cleanupSerialResources();
+      await cleanupSerial();
       setIsConnected(false);
       setConnectedLabel('');
     }
-  };
+  }, [cleanupSerial]);
 
-  const disconnectPort = async () => {
-    await cleanupSerialResources();
+  const connectSelectedPort = useCallback(async (port: SerialPort, nextBaudRate: number) => {
+    try {
+      await cleanupSerial();
+      await port.open({ baudRate: nextBaudRate });
+      portRef.current = port;
+      setConnectedLabel(formatPortLabel(port, 0));
+
+      const decoder = new TextDecoderStream();
+      readableClosedRef.current = (port.readable as ReadableStream<Uint8Array>).pipeTo(
+        decoder.writable as WritableStream<Uint8Array>,
+      );
+
+      const reader = decoder.readable.getReader();
+      readerRef.current = reader;
+      setIsConnected(true);
+      void readLoop(reader);
+    } catch (error) {
+      console.error('Failed to connect serial port:', error);
+      await cleanupSerial();
+      setIsConnected(false);
+      setConnectedLabel('');
+    }
+  }, [cleanupSerial, readLoop]);
+
+  const disconnect = useCallback(async () => {
+    await cleanupSerial();
     setIsConnected(false);
     setConnectedLabel('');
-  };
+  }, [cleanupSerial]);
 
-  const clearLogs = () => {
-    setLogs([]);
-  };
-
-  const exportCsv = () => {
-    const header = 'Timestamp,Message';
-    const rows = logs.map((l) => `${escapeCsvCell(l.timestamp)},${escapeCsvCell(l.message)}`);
-    const csv = [header, ...rows].join('\n');
-
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-
-    const a = document.createElement('a');
-    const date = new Date().toISOString().slice(0, 10);
-    a.href = url;
-    a.download = `serial_logs_${date}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
-  };
-
-  const sendToArduino = () => {
+  const send = useCallback(() => {
     sendQueueRef.current = sendQueueRef.current
       .then(async () => {
         const port = portRef.current;
         if (!port) return;
-
-        const suffix = lineEndingToSuffix(lineEnding);
-        const payload = sendText + suffix;
-        if (payload.length === 0) return;
+        const payload = sendText + lineEndingToSuffix(lineEnding);
+        if (!payload) return;
 
         const writer = port.writable.getWriter();
         try {
           await writer.write(textEncoderRef.current.encode(payload));
-        } catch (e) {
-          console.error('Send failed:', e);
         } finally {
           writer.releaseLock();
         }
-
         setSendText('');
       })
-      .catch((e) => console.error('Send queue:', e));
-  };
+      .catch((error) => console.error('Failed to send serial payload:', error));
+  }, [lineEnding, sendText]);
 
-  const addPort = async () => {
+  const addPort = useCallback(async () => {
     try {
-      const newPort = await navigator.serial.requestPort();
-      await refreshAuthorizedPorts(newPort);
-    } catch (e) {
-      if ((e as Error).name !== 'NotAllowedError') console.error('Add port failed:', e);
+      const port = await navigator.serial.requestPort();
+      await refreshAuthorizedPorts(port);
+    } catch (error) {
+      if ((error as Error).name !== 'NotAllowedError') {
+        console.error('Failed to authorize port:', error);
+      }
     }
-  };
+  }, [refreshAuthorizedPorts]);
 
-  const connectClick = async () => {
-    const port = selectedPortRef.current;
-    if (!port) return;
-    await connectSelectedPort(port, baudRate);
-  };
+  const exportCsv = useCallback(() => {
+    const rows = ['Timestamp,Message', ...logs.map((log) => `"${log.timestamp}","${log.message.replaceAll('"', '""')}"`)];
+    const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8' });
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(blob);
+    link.download = `serial_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(link.href);
+  }, [logs]);
 
-  const onBaudRateChange = (next: number) => {
-    setBaudRate(next);
-    if (!isConnected) return;
-
-    reconnectInFlightRef.current = (reconnectInFlightRef.current ?? Promise.resolve())
-      .then(async () => {
-        const port = selectedPortRef.current;
-        if (!port) return;
-        await disconnectPort();
-        await connectSelectedPort(port, next);
+  useEffect(() => {
+    if (!isSupported) return;
+    let isActive = true;
+    void navigator.serial
+      .getPorts()
+      .then((authorized) => {
+        if (!isActive) return;
+        const options: PortOption[] = authorized.map((port, index) => ({
+          key: `${index}-${formatPortLabel(port, index)}`,
+          label: formatPortLabel(port, index),
+          port,
+        }));
+        setPorts(options);
+        setSelectedPortKey((prev) => {
+          if (options.some((option) => option.key === prev)) return prev;
+          return options[0]?.key ?? '';
+        });
       })
-      .catch((e) => console.error('Reconnect failed:', e));
-  };
+      .catch((error) => console.error('Initial serial port refresh failed:', error));
+
+    return () => {
+      isActive = false;
+    };
+  }, [isSupported]);
+
+  useEffect(() => {
+    const found = ports.find((option) => option.key === selectedPortKey);
+    selectedPortRef.current = found?.port ?? null;
+  }, [ports, selectedPortKey]);
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [autoScroll, logs]);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    window.localStorage.setItem('neoserial_theme', theme);
+  }, [theme]);
+
+  useEffect(() => {
+    return () => {
+      void cleanupSerial();
+    };
+  }, [cleanupSerial]);
 
   if (!isSupported) {
     return (
-      <div className="flex items-center justify-center min-h-screen bg-white dark:bg-slate-950">
-        <div className="max-w-md w-full rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 backdrop-blur p-6 text-slate-900 dark:text-white shadow-xl">
-          <h1 className="text-2xl font-bold mb-2">Web Serial API Not Supported</h1>
-          <p className="text-slate-600 dark:text-white/70">
-            Please use a Chromium-based browser (Chrome, Edge, Opera) for this app.
-          </p>
+      <div style={{ minHeight: '100vh', background: 'var(--bg)', color: 'var(--text)', display: 'grid', placeItems: 'center' }}>
+        <div style={{ border: '1px solid var(--border)', borderRadius: 6, padding: 24, width: 'min(90vw, 420px)' }}>
+          <div style={{ fontWeight: 600, marginBottom: 8 }}>Web Serial API not supported</div>
+          <div style={{ color: 'var(--muted)', fontSize: 12 }}>Use Chrome, Edge, or Opera.</div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen text-slate-900 dark:text-white">
-      <div className="fixed inset-0 -z-10 bg-white dark:bg-slate-950" />
-      <div className="fixed inset-0 -z-10 dark:bg-[radial-gradient(1200px_circle_at_20%_10%,rgba(99,102,241,0.35),transparent_55%),radial-gradient(900px_circle_at_90%_30%,rgba(168,85,247,0.28),transparent_55%),radial-gradient(900px_circle_at_50%_90%,rgba(34,211,238,0.18),transparent_55%)]" />
-      <div className="fixed inset-0 -z-10 opacity-[0.03] dark:opacity-[0.06] [background-image:linear-gradient(to_right,rgba(0,0,0,.1)_1px,transparent_1px),linear-gradient(to_bottom,rgba(0,0,0,.1)_1px,transparent_1px)] dark:[background-image:linear-gradient(to_right,rgba(255,255,255,.6)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,.6)_1px,transparent_1px)] [background-size:64px_64px]" />
-
-      <header className="sticky top-0 z-20 border-b border-slate-200 dark:border-white/10 bg-white/60 dark:bg-slate-950/60 backdrop-blur">
-        <div className="mx-auto max-w-6xl px-4 py-3 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="h-9 w-9 rounded-xl bg-slate-100 dark:bg-white/5 border border-slate-300 dark:border-white/10 grid place-items-center dark:shadow-[0_0_30px_rgba(99,102,241,0.35)]">
-              <svg
-                width="18"
-                height="18"
-                viewBox="0 0 24 24"
-                fill="none"
-                xmlns="http://www.w3.org/2000/svg"
-                className="text-cyan-600 dark:text-cyan-300"
-              >
-                <path
-                  d="M12 2C7.6 2 4 5.6 4 10v3.2c0 .6-.3 1.2-.8 1.6l-1 1c-.4.4-.2 1 .3 1.2l2.2.9c.3.1.5.4.5.7V21c0 .6.4 1 1 1h2c.6 0 1-.4 1-1v-1h6v1c0 .6.4 1 1 1h2c.6 0 1-.4 1-1v-1.4c0-.3.2-.6.5-.7l2.2-.9c.5-.2.7-.8.3-1.2l-1-1c-.5-.4-.8-1-.8-1.6V10c0-4.4-3.6-8-8-8Z"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                />
-                <path
-                  d="M9 11.5h.01M15 11.5h.01"
-                  stroke="currentColor"
-                  strokeWidth="3"
-                  strokeLinecap="round"
-                />
-                <path
-                  d="M9.5 16c.8.7 1.7 1 2.5 1s1.7-.3 2.5-1"
-                  stroke="currentColor"
-                  strokeWidth="1.5"
-                  strokeLinecap="round"
-                />
-              </svg>
-            </div>
-            <div className="leading-tight">
-              <div className="text-lg font-bold tracking-wide">
-                Neo<span className="text-cyan-600 dark:text-cyan-300">Serial</span>
-              </div>
-              <div className="text-xs text-slate-600 dark:text-white/60">Web Serial Monitor for Arduino</div>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-white/5 px-3 py-2 text-sm text-slate-700 dark:text-white/90 hover:bg-slate-200 dark:hover:bg-white/10 transition"
-              aria-label="Toggle theme"
-              title="Toggle theme"
-            >
-              {theme === 'dark' ? '🌙' : '☀️'}
-            </button>
-          </div>
-        </div>
+    <div style={{ minHeight: '100vh', background: 'var(--bg)', color: 'var(--text)', display: 'flex', flexDirection: 'column' }}>
+      <header
+        style={{
+          borderBottom: '1px solid var(--border)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          padding: '12px 20px',
+        }}
+      >
+        <div style={{ fontSize: 13, fontWeight: 600, letterSpacing: '0.04em' }}>serial monitor</div>
+        <button
+          type="button"
+          onClick={() => setTheme((curr) => (curr === 'dark' ? 'light' : 'dark'))}
+          style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '4px 10px', fontSize: 11, color: 'var(--muted)' }}
+        >
+          {theme === 'dark' ? 'light' : 'dark'}
+        </button>
       </header>
 
-      <div className="mx-auto max-w-6xl px-4 py-8">
-        <div className="grid gap-4 lg:grid-cols-[420px_1fr]">
-          <section className="rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 backdrop-blur p-4 dark:shadow-[0_0_40px_rgba(168,85,247,0.12)]">
-            <div className="flex items-center justify-between gap-3 mb-4">
-              <h2 className="text-sm font-semibold tracking-wide text-slate-800 dark:text-white/90">Connection</h2>
-              <div className="flex items-center gap-2">
-                <span
-                  className={`inline-flex h-2.5 w-2.5 rounded-full ${
-                    isConnected ? 'bg-emerald-500 dark:bg-emerald-400 dark:shadow-[0_0_18px_rgba(52,211,153,0.7)]' : 'bg-rose-500 dark:bg-rose-400'
-                  }`}
-                />
-                <span className="text-xs font-semibold text-slate-700 dark:text-white/80">
-                  {isConnected ? 'Connected' : 'Disconnected'}
-                </span>
-              </div>
-            </div>
+      <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: 20, padding: 20, flex: 1 }}>
+        <aside style={{ borderRight: '1px solid var(--border)', paddingRight: 16 }}>
+          <div style={{ fontSize: 10, color: 'var(--muted)', marginBottom: 6, textTransform: 'uppercase', letterSpacing: '0.08em' }}>
+            connection
+          </div>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <select
+              value={selectedPortKey}
+              onChange={(event) => setSelectedPortKey(event.target.value)}
+              style={{ flex: 1, border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'var(--surface)' }}
+            >
+              <option value="" disabled>
+                {ports.length === 0 ? 'no ports authorized' : 'select port…'}
+              </option>
+              {ports.map((option) => (
+                <option key={option.key} value={option.key}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => void addPort()}
+              style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'var(--surface)' }}
+            >
+              + add
+            </button>
+          </div>
 
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-white/70 mb-1">
-                  Select Port
+          <div style={{ marginTop: 12, fontSize: 11, color: 'var(--muted)' }}>baud rate</div>
+          <select
+            value={baudRate}
+            onChange={async (event) => {
+              const next = Number(event.target.value);
+              setBaudRate(next);
+              if (isConnected && selectedPortRef.current) {
+                await disconnect();
+                await connectSelectedPort(selectedPortRef.current, next);
+              }
+            }}
+            style={{ width: '100%', border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'var(--surface)' }}
+          >
+            {BAUD_RATES.map((rate) => (
+              <option key={rate} value={rate}>
+                {rate}
+              </option>
+            ))}
+          </select>
+
+          <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
+            {!isConnected ? (
+              <button
+                type="button"
+                onClick={() => {
+                  if (selectedPort) void connectSelectedPort(selectedPort, baudRate);
+                }}
+                disabled={!selectedPort}
+                style={{
+                  flex: 1,
+                  border: '1px solid var(--text)',
+                  background: 'var(--text)',
+                  color: 'var(--bg)',
+                  borderRadius: 4,
+                  padding: '8px 10px',
+                  opacity: selectedPort ? 1 : 0.5,
+                }}
+              >
+                connect
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void disconnect()}
+                style={{ flex: 1, border: '1px solid var(--red)', background: 'var(--red)', color: '#fff', borderRadius: 4, padding: '8px 10px' }}
+              >
+                disconnect
+              </button>
+            )}
+          </div>
+
+          <div style={{ marginTop: 12, fontSize: 11, color: isConnected ? 'var(--green)' : 'var(--red)' }}>
+            {isConnected ? connectedLabel || 'connected' : 'disconnected'}
+          </div>
+
+          <div style={{ marginTop: 12, display: 'flex', gap: 8 }}>
+            <button type="button" onClick={() => { setLogs([]); setDataPoints([]); }} style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'transparent' }}>
+              clear
+            </button>
+            <button
+              type="button"
+              onClick={exportCsv}
+              disabled={logs.length === 0}
+              style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'transparent', opacity: logs.length ? 1 : 0.5 }}
+            >
+              export .csv
+            </button>
+            <button type="button" onClick={() => void refreshAuthorizedPorts()} style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'transparent' }}>
+              refresh
+            </button>
+          </div>
+        </aside>
+
+        <main style={{ minWidth: 0, display: 'flex', flexDirection: 'column' }}>
+          <div style={{ display: 'flex', borderBottom: '1px solid var(--border)' }}>
+            {(['monitor', 'graphs'] as Tab[]).map((value) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setTab(value)}
+                style={{
+                  border: 'none',
+                  background: 'none',
+                  padding: '8px 16px',
+                  fontSize: 12,
+                  color: tab === value ? 'var(--text)' : 'var(--muted)',
+                  borderBottom: tab === value ? '2px solid var(--text)' : '2px solid transparent',
+                }}
+              >
+                {value}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'monitor' && (
+            <div style={{ border: '1px solid var(--border)', borderTop: 'none', background: 'var(--surface)', flex: 1, display: 'flex', flexDirection: 'column' }}>
+              <div style={{ padding: '8px 12px', borderBottom: '1px solid var(--border)', display: 'flex', justifyContent: 'space-between', fontSize: 11, color: 'var(--muted)' }}>
+                <span>output</span>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <input type="checkbox" checked={autoScroll} onChange={(event) => setAutoScroll(event.target.checked)} />
+                  scroll
                 </label>
-                <div className="flex gap-2">
-                  <select
-                    value={selectedPortKey}
-                    onChange={(e) => setSelectedPortKey(e.target.value)}
-                    className="flex-1 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-slate-950/50 px-3 py-2.5 text-sm text-slate-900 dark:text-white outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/20"
-                  >
-                    <option value="" disabled>
-                      {ports.length === 0 ? 'No authorized ports' : 'Select a port…'}
-                    </option>
-                    {ports.map((p) => (
-                      <option key={p.key} value={p.key}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    onClick={addPort}
-                    className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-white/5 px-3 py-2.5 text-sm font-semibold text-slate-700 dark:text-white/90 hover:bg-slate-200 dark:hover:bg-white/10 transition"
-                    title="Add/authorize a new port"
-                  >
-                    Add Port
-                  </button>
-                </div>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-white/50">
-                  Tip: “Select Port” lists already-authorized devices. Use “Add Port” to authorize a new one.
-                </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-600 dark:text-white/70 mb-1">
-                  Baud Rate
-                </label>
-                <select
-                  value={baudRate}
-                  onChange={(e) => onBaudRateChange(Number(e.target.value))}
-                  className="w-full rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-slate-950/50 px-3 py-2.5 text-sm text-slate-900 dark:text-white outline-none focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20"
-                >
-                  {BAUD_RATES.map((b) => (
-                    <option key={b} value={b}>
-                      {b}
-                    </option>
-                  ))}
-                </select>
-                <div className="mt-1 text-[11px] text-slate-500 dark:text-white/50">
-                  Changing baud while connected will reconnect automatically.
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-2 pt-1">
-                {!isConnected ? (
-                  <button
-                    type="button"
-                    onClick={connectClick}
-                    disabled={!selectedPortRef.current}
-                    className="flex-1 rounded-xl bg-cyan-500 hover:bg-cyan-600 dark:bg-cyan-500/90 dark:hover:bg-cyan-400 text-slate-950 font-semibold py-2.5 transition disabled:opacity-40 disabled:cursor-not-allowed dark:shadow-[0_0_28px_rgba(34,211,238,0.35)]"
-                  >
-                    Connect
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={disconnectPort}
-                    className="flex-1 rounded-xl bg-rose-500 hover:bg-rose-600 dark:bg-rose-500/90 dark:hover:bg-rose-400 text-slate-950 font-semibold py-2.5 transition dark:shadow-[0_0_28px_rgba(244,63,94,0.25)]"
-                  >
-                    Disconnect
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={clearLogs}
-                  className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-white/5 px-4 py-2.5 text-sm font-semibold text-slate-700 dark:text-white/90 hover:bg-slate-200 dark:hover:bg-white/10 transition"
-                >
-                  Clear Logs
-                </button>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-slate-950/30 px-3 py-2">
-                <div className="text-xs text-slate-600 dark:text-white/70">
-                  <span className="font-semibold text-slate-700 dark:text-white/85">Connected to:</span>{' '}
-                  {isConnected ? connectedLabel || 'Serial Port' : '—'}
-                </div>
-                <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 dark:text-white/80 select-none">
-                  <input
-                    type="checkbox"
-                    checked={autoScroll}
-                    onChange={(e) => setAutoScroll(e.target.checked)}
-                    className="h-4 w-4 accent-cyan-600 dark:accent-cyan-400"
-                  />
-                  Auto-scroll
-                </label>
-              </div>
-
-              <div className="flex gap-2">
-                <button
-                  type="button"
-                  onClick={exportCsv}
-                  disabled={logs.length === 0}
-                  className="flex-1 rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-white/5 px-4 py-2.5 text-sm font-semibold text-slate-700 dark:text-white/90 hover:bg-slate-200 dark:hover:bg-white/10 transition disabled:opacity-40 disabled:cursor-not-allowed"
-                >
-                  Export CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={() => refreshAuthorizedPorts().catch(() => void 0)}
-                  className="rounded-xl border border-slate-300 dark:border-white/10 bg-slate-100 dark:bg-white/5 px-4 py-2.5 text-sm font-semibold text-slate-700 dark:text-white/90 hover:bg-slate-200 dark:hover:bg-white/10 transition"
-                  title="Refresh authorized ports list"
-                >
-                  Refresh
-                </button>
-              </div>
-            </div>
-          </section>
-
-          <section className="rounded-2xl border border-slate-200 dark:border-white/10 bg-slate-50 dark:bg-white/5 backdrop-blur overflow-hidden dark:shadow-[0_0_50px_rgba(34,211,238,0.10)]">
-            <div className="border-b border-slate-200 dark:border-white/10 px-4 py-3 flex items-center justify-between gap-3">
-              <div className="text-sm font-semibold text-slate-900 dark:text-white/90">Serial Output</div>
-              <div className="text-xs text-slate-500 dark:text-white/55">
-                Messages: <span className="text-slate-700 dark:text-white/80 font-semibold">{logs.length}</span>
-              </div>
-            </div>
-
-            <div className="bg-white dark:bg-black/70">
-              <div className="h-[min(30rem,60vh)] overflow-y-auto p-4 font-mono text-[13px] leading-relaxed">
+              <div style={{ padding: '12px', overflowY: 'auto', height: 'min(36rem, 62vh)' }}>
                 {logs.length === 0 ? (
-                  <div className="text-slate-400 dark:text-white/45">Waiting for data…</div>
+                  <div style={{ color: 'var(--muted)', fontSize: 12 }}>waiting for data…</div>
                 ) : (
                   logs.map((log) => (
-                    <div
-                      key={log.id}
-                      className="mb-1 text-emerald-600 dark:text-emerald-200/90 dark:[text-shadow:0_0_18px_rgba(52,211,153,0.15)]"
-                    >
-                      <span className="text-slate-400 dark:text-white/35">[{log.timestamp}]</span>{' '}
-                      <span className="text-slate-800 dark:text-white/90">{log.message}</span>
+                    <div key={log.id} style={{ display: 'flex', gap: 10, fontSize: 12, marginBottom: 2 }}>
+                      <span style={{ color: 'var(--muted)', fontSize: 11, flexShrink: 0 }}>{log.timestamp}</span>
+                      <span style={{ color: 'var(--green)', wordBreak: 'break-all' }}>{log.message}</span>
                     </div>
                   ))
                 )}
                 <div ref={logsEndRef} />
               </div>
 
-              <div className="border-t border-slate-200 dark:border-white/10 bg-slate-100 dark:bg-slate-950/40 px-4 py-4">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-cyan-600 dark:text-cyan-300/90 mb-2">
-                  Send
-                </div>
+              <div style={{ borderTop: '1px solid var(--border)', padding: '10px 12px', display: 'flex', gap: 8, background: 'var(--bg)' }}>
+                <select
+                  value={lineEnding}
+                  onChange={(event) => setLineEnding(event.target.value as LineEnding)}
+                  disabled={!isConnected}
+                  style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '7px 10px', background: 'var(--surface)', opacity: isConnected ? 1 : 0.5 }}
+                >
+                  <option value="none">no ending</option>
+                  <option value="lf">newline \n</option>
+                  <option value="cr">return \r</option>
+                  <option value="crlf">both \r\n</option>
+                </select>
+
                 <form
-                  className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    sendToArduino();
+                  style={{ display: 'contents' }}
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    send();
                   }}
                 >
-                  <select
-                    id="line-ending"
-                    value={lineEnding}
-                    onChange={(e) => setLineEnding(e.target.value as LineEnding)}
-                    disabled={!isConnected}
-                    title="Line ending"
-                    aria-label="Line ending"
-                    className="w-full sm:w-auto shrink-0 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-slate-950/60 px-3 py-3 text-sm text-slate-900 dark:text-white outline-none focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/20 disabled:cursor-not-allowed disabled:opacity-50 sm:min-w-[12rem]"
-                  >
-                    <option value="none">No line ending</option>
-                    <option value="lf">Newline</option>
-                    <option value="cr">Carriage return</option>
-                    <option value="crlf">Both NL &amp; CR</option>
-                  </select>
                   <input
-                    id="send-input"
-                    type="text"
                     value={sendText}
-                    onChange={(e) => setSendText(e.target.value)}
+                    onChange={(event) => setSendText(event.target.value)}
                     disabled={!isConnected}
-                    placeholder={
-                      isConnected
-                        ? 'Type message, press Enter or click Send…'
-                        : 'Connect to enable sending'
-                    }
-                    autoComplete="off"
-                    spellCheck={false}
-                    aria-label="Message to send over serial"
-                    className="min-h-12 w-full min-w-0 flex-1 rounded-xl border border-slate-300 dark:border-white/10 bg-white dark:bg-slate-950/70 px-4 py-3 text-base text-slate-900 dark:text-white outline-none placeholder:text-slate-400 dark:placeholder:text-white/35 focus:border-fuchsia-400/60 focus:ring-2 focus:ring-fuchsia-400/20 disabled:cursor-not-allowed disabled:opacity-60"
+                    placeholder={isConnected ? 'type message…' : 'connect to send'}
+                    style={{ flex: 1, border: '1px solid var(--border)', borderRadius: 4, padding: '8px 10px', background: 'var(--surface)', opacity: isConnected ? 1 : 0.5 }}
                   />
                   <button
                     type="submit"
                     disabled={!isConnected}
-                    className="min-h-12 shrink-0 rounded-xl bg-fuchsia-600 hover:bg-fuchsia-700 dark:bg-fuchsia-500/90 dark:hover:bg-fuchsia-400 text-white dark:text-slate-950 font-semibold px-6 py-3 transition disabled:opacity-40 disabled:cursor-not-allowed dark:shadow-[0_0_30px_rgba(168,85,247,0.35)]"
+                    style={{ border: 'none', borderRadius: 4, padding: '8px 16px', background: 'var(--text)', color: 'var(--bg)', opacity: isConnected ? 1 : 0.5 }}
                   >
-                    Send
+                    send
                   </button>
                 </form>
               </div>
             </div>
-          </section>
-        </div>
+          )}
+
+          {tab === 'graphs' && (
+            <div style={{ border: '1px solid var(--border)', borderTop: 'none', background: 'var(--surface)', padding: 14 }}>
+              {dataPoints.length === 0 ? (
+                <div style={{ height: 300, display: 'grid', placeItems: 'center', color: 'var(--muted)', fontSize: 12 }}>
+                  no numeric data yet — connect and receive data
+                </div>
+              ) : (
+                <>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 10, marginBottom: 12 }}>
+                    {[
+                      ['latest', latest.toFixed(1)],
+                      ['min', minVal.toFixed(1)],
+                      ['max', maxVal.toFixed(1)],
+                      ['avg', avgVal.toFixed(1)],
+                    ].map(([label, value]) => (
+                      <div key={label} style={{ border: '1px solid var(--border)', borderRadius: 4, padding: '10px 12px' }}>
+                        <div style={{ fontSize: 20, fontWeight: 700 }}>{value}</div>
+                        <div style={{ fontSize: 10, color: 'var(--muted)', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{label}</div>
+                      </div>
+                    ))}
+                  </div>
+                  <ResponsiveContainer width="100%" height={320}>
+                    <LineChart data={dataPoints}>
+                      <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" />
+                      <XAxis dataKey="t" tick={{ fontSize: 10, fill: 'var(--muted)' }} interval="preserveStartEnd" />
+                      <YAxis tick={{ fontSize: 10, fill: 'var(--muted)' }} width={36} />
+                      <Tooltip
+                        contentStyle={{
+                          background: 'var(--surface)',
+                          border: '1px solid var(--border)',
+                          color: 'var(--text)',
+                          borderRadius: 4,
+                          fontSize: 11,
+                        }}
+                      />
+                      <Line type="monotone" dataKey="v" stroke="#6366f1" strokeWidth={2} dot={false} />
+                    </LineChart>
+                  </ResponsiveContainer>
+                </>
+              )}
+            </div>
+          )}
+        </main>
       </div>
     </div>
   );
